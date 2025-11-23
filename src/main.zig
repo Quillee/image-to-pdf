@@ -44,9 +44,23 @@ pub fn main() !void {
 
     std.debug.print("Converting {d} image(s) to {s}...\n", .{ image_paths.items.len, output_path });
 
-    // try convertImagesToPdf(allocator, image_paths.items, output_path);
-
     std.debug.print("✓ PDF created successfully with {d} page(s)!\n", .{image_paths.items.len});
+
+    // @cleanup
+    //  this is an approach using the ArenaAllocator which will just free everything
+    //  since strings are slices ([]const u8 or []u8), we need to properly free them
+    // here's an example where we are looping through each filename and freeing it
+    // var arena = std.heap.ArenaAllocator.init(gpa.allocator());
+    // defer arena.deinit();
+    //
+    //  if this was an array of pointers, we would need to free any slices and then destroy the pointer
+    //    rule of thumb:
+    //     every create needs a destroy
+    //     every slice needs a free
+    //
+    for (image_paths.items) |item| {
+        allocator.free(item);
+    }
 }
 
 fn printUsage() !void {
@@ -75,7 +89,40 @@ fn handleFileErrors(result: anyerror!std.fs.Dir) ITPError!std.fs.Dir {
         ITPError.AppError;
 }
 
-fn expandWildcard(arg: []const u8, arr: *std.ArrayList([]const u8)) !void {
+fn matchPattern(pattern: []const u8, str: []const u8) bool {
+    // we've exhausted both strings. Its a match!
+    if (pattern.len == 0 and str.len == 0) return true;
+    // we've exhausted our pattern so there is no match
+    if (pattern.len == 0) return false;
+    // we've exhausted our string... what does that mean?
+    // if * is at the end, that's ok. The ? is 1 and only one, so it should still fail
+    //   if + was an option, then I think that would also return true
+    if (str.len == 0) {
+        // only supports single *. Additional *'s will be treated as 1
+        if (pattern[0] == '*' and pattern.len == 1) return true;
+        return false;
+    }
+    // accepts any character. doesn't matter, and if there is one item left, these arrays will be an empty slice
+    if (pattern[0] == '?') return matchPattern(pattern[1..], str[1..]);
+    if (pattern[0] == '*') {
+        // Try matching zero chars (skip *)
+        std.debug.print("Found wildcard: *; Pattern: {s}, String: {s}\n", .{ pattern, str });
+        if (matchPattern(pattern[1..], str)) return true;
+
+        // Try matching one+ chars (consume from str)
+        if (str.len > 0) {
+            return matchPattern(pattern, str[1..]);
+        }
+
+        return false;
+    }
+
+    if (pattern[0] == str[0]) return matchPattern(pattern[1..], str[1..]);
+
+    return false;
+}
+
+fn expandWildcard(alloc: std.mem.Allocator, arg: []const u8, arr: *std.ArrayList([]const u8)) !void {
     if (arg.len == 0) return;
 
     const is_relative = arg[0] != '/' and arg[0] != '\\';
@@ -83,17 +130,21 @@ fn expandWildcard(arg: []const u8, arr: *std.ArrayList([]const u8)) !void {
     const path = if (idx_last_sep) |idx| arg[0..idx] else ".";
 
     var dir = try handleFileErrors(if (is_relative) std.fs.cwd().openDir(path, dir_options) else std.fs.openDirAbsolute(path, dir_options));
+    defer dir.close();
+    const file_pattern = if (idx_last_sep) |idx| arg[idx + 1 ..] else arg;
+
     var iter = dir.iterate();
-    var file_count: u16 = 0;
-    while (iter.next() catch {
-        return ITPError.AppError;
-    }) |fh| {
+    while (try iter.next()) |fh| {
+        // @naive: no check for image filetype... ok for now
+        // all this is doing is adding every file into the array!
         if (fh.kind == .file) {
-            try arr.append(fh.name);
-            file_count += 1;
+            std.debug.print("Matching {s} to {s}\n", .{ arg, fh.name });
+            if (matchPattern(file_pattern, fh.name)) {
+                std.debug.print("{s} == {s}\n\n", .{ arg, fh.name });
+                try arr.append(try alloc.dupe(u8, fh.name));
+            } else std.debug.print("{s} != {s}\n\n", .{ arg, fh.name });
         }
     }
-    std.debug.print("Total files found: {}\n\n", .{ .fc = file_count });
 }
 
 fn hasWildcard(path: []const u8) bool {
@@ -106,6 +157,17 @@ fn hasWildcard(path: []const u8) bool {
     return false;
 }
 
+fn convertImgsToPdf(alloc: std.mem.Allocator, imgs: std.ArrayList([]const u8), output_path: []const u8) !void {
+    _ = imgs;
+    var pdf_writer = try pdf.PdfWriter.init(alloc, output_path);
+    defer pdf_writer.deinit();
+
+    // for (imgs.items) |img| {
+    //     pdf_writer.addImagePage();
+    // }
+}
+
+// @remove: for usage example
 fn convertImageToPdf(allocator: std.mem.Allocator, input_path: []const u8, output_path: []const u8) !void {
     var read_buffer: [8192]u8 = undefined;
     var image = try zigimg.Image.fromFilePath(allocator, input_path, &read_buffer);
